@@ -48,15 +48,24 @@ optim:
   clip_grad: 1.0
   lr_scheduler: cosine
 loss:
-  # Token-weighting rule. One of {sft, dft, prift_prob, prift_mass}.
-  #   sft         : standard token CE (m_t = 1)
-  #   dft         : CE weighted by detached online target prob (m_t = sg(p_online(y_t)))
-  #   prift_prob  : CE weighted by frozen-reference target prob (m_t = p_ref(y_t))
-  #   prift_mass  : CE on tokens whose reference score
+  # The only experimental switch in Unified-SFT.
+  # One of {sft, dft, harmo_saft, asft, prift_mass, ours}.
+  #   sft          : standard token CE (m_t = 1)
+  #   dft          : CE weighted by detached online gold probability
+  #   harmo_saft  : CE weighted by p/(gamma + (1-gamma)p)
+  #   asft         : DFT plus KL(frozen Base || online model)
+  #   prift_mass   : CE on tokens whose frozen-reference score
   #                 lower_mass_t + p_ref(y_t) >= mass_threshold, where
   #                 lower_mass_t = sum_v p_ref(v) * 1[p_ref(v) < p_ref(y_t)]
+  #   ours         : current registered SCOPE-E objective
   method: dft
-  # Path to the frozen pretrained reference model used by prift_*.
+  # Registered Harmonic-SAFT setting: gamma=0.5 -> 2p/(1+p).
+  harmo_gamma: 0.5
+  # Official bf16 ASFT recommendation.
+  asft_kl_coef: 0.03
+  # Pin the exact algorithm represented by the public name "ours".
+  ours_name: scope_e
+  # Path to the frozen Base model used by ASFT, PriFT-mass, and ours.
   # When null, defaults to model.partial_pretrain (the model's own pre-SFT checkpoint).
   reference_model_path: null
   # Selection threshold tau for prift_mass.

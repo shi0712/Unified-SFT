@@ -1,5 +1,13 @@
 <div align="center">
 
+# Unified-SFT (based on PriFT)
+
+This working tree provides one controlled trainer for SFT, DFT,
+Harmonic-SAFT, ASFT, PriFT-mass, and the current registered `ours` objective.
+See [UNIFIED_FRAMEWORK.md](UNIFIED_FRAMEWORK.md) for the invariant protocol,
+exact formulas, and the registered 100K launcher.  The original upstream
+PriFT README follows for provenance.
+
 # PriFT: Prior-Support Guided Supervised Fine-Tuning
 
 </div>

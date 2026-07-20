@@ -41,7 +41,18 @@ from tqdm import tqdm
 from transformers import AutoConfig, AutoModelForCausalLM, PreTrainedModel
 
 import verl.utils.hdfs_io as hdfs_io
-from verl.trainer.prift_weights import dft_weights, prift_mass_weights, prift_prob_weights
+from verl.trainer.unified_objectives import (
+    REFERENCE_METHODS,
+    SUPPORTED_METHODS,
+    dft_weights,
+    harmo_saft_weights,
+    prift_mass_weights,
+    reference_forward_kl,
+    reference_mass,
+    scope_e_weights,
+    sft_weights,
+    target_log_probabilities,
+)
 from verl.utils.dataset import SFTDataset
 from verl.utils.dataset.multiturn_sft_dataset import MultiTurnSFTDataset
 from verl.utils.debug import log_gpu_memory_usage
@@ -103,24 +114,39 @@ class FSDPSFTTrainer:
         if self.config.data.chat_template is not None:
             raise ValueError("Apply Chat template from config is not supported yet.")
 
-        # ---- Token-weighting (PriFT / DFT / SFT) configuration ----
-        # Default to "dft" so existing fsdp_dft_trainer commands keep their behavior.
+        # ---- Unified SFT-family objective configuration ----
+        # Default to DFT for backward compatibility with the upstream PriFT
+        # entrypoint.  Every method below shares this exact trainer.
         loss_cfg = self.config.get("loss", None)
         self.loss_method = loss_cfg.get("method", "dft") if loss_cfg is not None else "dft"
-        valid_methods = {"sft", "dft", "prift_prob", "prift_mass"}
-        if self.loss_method not in valid_methods:
-            raise ValueError(f"Unknown loss.method={self.loss_method}, expected one of {valid_methods}")
+        if self.loss_method not in SUPPORTED_METHODS:
+            raise ValueError(
+                f"Unknown loss.method={self.loss_method}, expected one of "
+                f"{sorted(SUPPORTED_METHODS)}"
+            )
+        self.harmo_gamma = float(loss_cfg.get("harmo_gamma", 0.5)) if loss_cfg is not None else 0.5
+        self.asft_kl_coef = float(loss_cfg.get("asft_kl_coef", 0.03)) if loss_cfg is not None else 0.03
+        self.ours_name = str(loss_cfg.get("ours_name", "scope_e")) if loss_cfg is not None else "scope_e"
+        if self.ours_name != "scope_e":
+            raise ValueError(
+                f"Unknown loss.ours_name={self.ours_name}; the registered current ours is scope_e"
+            )
         self.mass_threshold = loss_cfg.get("mass_threshold", 0.5) if loss_cfg is not None else 0.5
         self.mass_vocab_chunk = loss_cfg.get("mass_vocab_chunk", None) if loss_cfg is not None else None
         self.reference_model_path = loss_cfg.get("reference_model_path", None) if loss_cfg is not None else None
         self.reference_micro_batch_size = (
             loss_cfg.get("reference_micro_batch_size", None) if loss_cfg is not None else None
         )
-        self.use_reference = self.loss_method in ("prift_prob", "prift_mass")
+        self.use_reference = self.loss_method in REFERENCE_METHODS
         # Populated in _build_model_optimizer when a reference is needed.
         self.reference_model = None
         if self.device_mesh.get_rank() == 0:
-            print(f"[PriFT] loss.method={self.loss_method}, use_reference={self.use_reference}")
+            print(
+                "[Unified-SFT] "
+                f"loss.method={self.loss_method}, use_reference={self.use_reference}, "
+                f"harmo_gamma={self.harmo_gamma}, asft_kl_coef={self.asft_kl_coef}, "
+                f"ours_name={self.ours_name}"
+            )
 
         # normalize dp size
         self._normalize_config_bsz()
@@ -136,7 +162,8 @@ class FSDPSFTTrainer:
         # build model
         self._build_model_optimizer()
 
-        # build the frozen pretrained reference used by PriFT (prift_prob/prift_mass)
+        # Build one frozen copy of the exact Base initialization when required.
+        # It is a prior/anchor, never a stronger teacher.
         self._build_reference_model()
 
         # TODO: add checkpoint manager
@@ -356,7 +383,7 @@ class FSDPSFTTrainer:
             raise ValueError(f"Unknown lr scheduler: {self.config.optim.lr_scheduler}")
 
     def _build_reference_model(self):
-        """Load the frozen pretrained reference model used by PriFT.
+        """Load the frozen Base initialization used by reference objectives.
 
         The reference is loaded once, kept in eval mode with gradients disabled, and
         is *never* added to the optimizer/scheduler nor saved by the checkpointer. It
@@ -369,7 +396,7 @@ class FSDPSFTTrainer:
         ref_path = self.reference_model_path or self.config.model.partial_pretrain
         local_ref_path = copy_to_local(src=ref_path, verbose=True)
         if self.device_mesh.get_rank() == 0:
-            print(f"[PriFT] Loading frozen reference model from: {ref_path}")
+            print(f"[Unified-SFT] Loading frozen Base reference from: {ref_path}")
 
         trust_remote_code = self.config.model.trust_remote_code
         ref_config = AutoConfig.from_pretrained(local_ref_path, trust_remote_code=trust_remote_code)
@@ -403,28 +430,31 @@ class FSDPSFTTrainer:
         log_gpu_memory_usage("After reference model allocation", logger=logger)
 
     def _token_weights(self, method, shift_logits, shift_labels, ref_logits=None):
-        """Compute detached per-token weights m_t for the weighted-SFT objective.
+        """Compute detached token weights for objectives without full-vocab KL.
 
         All inputs are flattened to (N, ...) where N = batch * (seqlen - 1) and
         already aligned with the shifted CE targets. The returned weight tensor has
         shape (N,) and never carries gradients (it only rescales the loss magnitude).
 
         method:
-          - "sft"        : m_t = 1
-          - "dft"        : m_t = sg(p_online(y_t)), online target probability
-          - "prift_prob" : m_t = p_ref(y_t), frozen-reference target probability
-          - "prift_mass" : m_t = 1[ lower_mass_t + p_ref(y_t) >= tau ]
-        For the prift_* methods, ref_logits (the frozen-reference shifted logits,
-        same shape as shift_logits) must be provided. They are added in later commits.
+          - "sft"         : m_t = 1
+          - "dft"         : m_t = sg(p_online(y_t))
+          - "harmo_saft" : m_t = p/(gamma + (1-gamma)p)
+          - "prift_mass"  : m_t = 1[cumulative frozen support >= tau]
+
+        ASFT and ours require additional reference signals and are handled by
+        dedicated helpers in ``_compute_loss_and_backward``.
         """
         if method == "sft":
-            ref_dtype = shift_logits.dtype if shift_logits is not None else torch.float32
-            return torch.ones_like(shift_labels, dtype=ref_dtype)
+            return sft_weights(shift_labels)
         if method == "dft":
             return dft_weights(shift_logits, shift_labels)
-        if method == "prift_prob":
-            assert ref_logits is not None, "prift_prob requires reference logits"
-            return prift_prob_weights(ref_logits, shift_labels)
+        if method == "harmo_saft":
+            return harmo_saft_weights(
+                shift_logits,
+                shift_labels,
+                gamma=self.harmo_gamma,
+            )
         if method == "prift_mass":
             assert ref_logits is not None, "prift_mass requires reference logits"
             return prift_mass_weights(
@@ -433,14 +463,16 @@ class FSDPSFTTrainer:
         raise NotImplementedError(f"Token weights for method={method} are not implemented")
 
     def _reference_weights(self, input_ids, attention_mask, position_ids):
-        """Run the frozen reference forward on the current batch and return detached
-        per-token weights aligned with the flattened shifted CE targets, shape (N,).
+        """Return frozen-reference PriFT-mass weights for one micro-batch.
 
         The reference is run under torch.no_grad(), optionally micro-batched over the
         sequence dimension (loss.reference_micro_batch_size) to bound peak memory, and
         its logits are freed as soon as the scalar per-token weight is computed.
         """
         assert self.reference_model is not None, "reference model has not been built"
+        if self.loss_method != "prift_mass":
+            raise RuntimeError("_reference_weights is only valid for prift_mass")
+        self.reference_model.eval()
         bsz, _ = input_ids.shape
         targets = input_ids[:, 1:]  # (B, T-1), same shift as the online CE targets
         chunk = self.reference_micro_batch_size or bsz
@@ -467,10 +499,178 @@ class FSDPSFTTrainer:
         weights = torch.cat(weights_chunks, dim=0)  # (B, T-1)
         return weights.reshape(-1).detach()
 
+    @torch.no_grad()
+    def _reference_support_score(
+        self,
+        input_ids,
+        attention_mask,
+        position_ids,
+        token_loss_mask,
+    ):
+        """Return PriFT cumulative support on response tokens only."""
+
+        assert self.reference_model is not None, "reference model has not been built"
+        self.reference_model.eval()
+        bsz = input_ids.shape[0]
+        chunk = max(1, int(self.reference_micro_batch_size or bsz))
+        support_chunks = []
+        for start in range(0, bsz, chunk):
+            end = min(start + chunk, bsz)
+            ref_out = self.reference_model(
+                input_ids=input_ids[start:end],
+                attention_mask=attention_mask[start:end],
+                position_ids=position_ids[start:end],
+                use_cache=False,
+            )
+            ref_logits = ref_out.logits[:, :-1, :]
+            labels = input_ids[start:end, 1:].to(ref_logits.device)
+            mask = token_loss_mask[start:end].bool()
+            flat_mask = mask.reshape(-1)
+            support = torch.zeros_like(mask, dtype=torch.float32)
+            if bool(flat_mask.any()):
+                selected_logits = ref_logits.reshape(-1, ref_logits.shape[-1])[flat_mask]
+                selected_labels = labels.reshape(-1)[flat_mask]
+                selected_support = reference_mass(
+                    selected_logits,
+                    selected_labels,
+                    vocab_chunk=self.mass_vocab_chunk,
+                )
+                support.reshape(-1)[flat_mask] = selected_support
+                del selected_logits, selected_labels, selected_support
+            support_chunks.append(support)
+            del ref_out, ref_logits
+        return torch.cat(support_chunks, dim=0).detach()
+
+    def _reference_kl(
+        self,
+        input_ids,
+        attention_mask,
+        position_ids,
+        student_shift_logits,
+    ):
+        """Return per-token ASFT KL while retaining only the student graph."""
+
+        assert self.reference_model is not None, "reference model has not been built"
+        self.reference_model.eval()
+        bsz = input_ids.shape[0]
+        chunk = max(1, int(self.reference_micro_batch_size or bsz))
+        kl_chunks = []
+        for start in range(0, bsz, chunk):
+            end = min(start + chunk, bsz)
+            with torch.no_grad():
+                ref_out = self.reference_model(
+                    input_ids=input_ids[start:end],
+                    attention_mask=attention_mask[start:end],
+                    position_ids=position_ids[start:end],
+                    use_cache=False,
+                )
+                ref_logits = ref_out.logits[:, :-1, :].contiguous()
+            student_logits = student_shift_logits[start:end]
+            kl_chunks.append(reference_forward_kl(student_logits, ref_logits))
+            del ref_out, ref_logits, student_logits
+        return torch.cat(kl_chunks, dim=0)
+
+    @torch.no_grad()
+    def _first_pass_online_log_probability(self, batch):
+        """Collect current gold probabilities for the exact SCOPE-E budget."""
+
+        input_ids = batch["input_ids"].to(self.device_name)
+        attention_mask = batch["attention_mask"].to(self.device_name)
+        position_ids = batch["position_ids"].to(self.device_name)
+        token_loss_mask = batch["loss_mask"][:, :-1].to(self.device_name).bool()
+        with torch.autocast(device_type=self.device_name, dtype=torch.bfloat16):
+            output = self.fsdp_model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                use_cache=False,
+            )
+            shift_logits = output.logits[:, :-1, :].contiguous()
+        labels = input_ids[:, 1:].contiguous().to(shift_logits.device)
+        log_probability = target_log_probabilities(
+            shift_logits.reshape(-1, shift_logits.shape[-1]),
+            labels.reshape(-1),
+        ).view_as(token_loss_mask)
+        del output, shift_logits
+        return log_probability, token_loss_mask
+
+    @torch.no_grad()
+    def _prepare_ours_coefficients(self, batch):
+        """Solve ours once on the complete 256-response optimizer batch.
+
+        The no-grad first pass and all-gather make the fixed budget invariant
+        to both gradient-accumulation micro-batches and FSDP rank partitioning.
+        """
+
+        micro_batches = batch.split(self.config.data.micro_batch_size_per_gpu)
+        local_log_probabilities = []
+        local_support_scores = []
+        local_masks = []
+        local_measure_scales = []
+        for micro_batch in micro_batches:
+            log_probability, mask = self._first_pass_online_log_probability(micro_batch)
+            input_ids = micro_batch["input_ids"].to(self.device_name)
+            attention_mask = micro_batch["attention_mask"].to(self.device_name)
+            position_ids = micro_batch["position_ids"].to(self.device_name)
+            support = self._reference_support_score(
+                input_ids,
+                attention_mask,
+                position_ids,
+                mask,
+            )
+
+            valid_tokens = mask.sum().clamp_min(1).to(torch.float32)
+            if self.config.data.balance_dp_token:
+                torch.distributed.all_reduce(valid_tokens)
+                loss_measure_scale = torch.distributed.get_world_size() / valid_tokens
+            else:
+                loss_measure_scale = 1.0 / valid_tokens
+            local_log_probabilities.append(log_probability)
+            local_support_scores.append(support)
+            local_masks.append(mask)
+            local_measure_scales.append(
+                torch.ones(
+                    (mask.shape[0], 1),
+                    dtype=torch.float32,
+                    device=mask.device,
+                )
+                * loss_measure_scale
+            )
+
+        local_log_probability = torch.cat(local_log_probabilities, dim=0)
+        local_support = torch.cat(local_support_scores, dim=0)
+        local_mask = torch.cat(local_masks, dim=0)
+        local_measure_scale = torch.cat(local_measure_scales, dim=0)
+        world_size = torch.distributed.get_world_size()
+        rank = torch.distributed.get_rank()
+
+        def gather_equal_shape(tensor):
+            gathered = [torch.empty_like(tensor) for _ in range(world_size)]
+            torch.distributed.all_gather(gathered, tensor.contiguous())
+            return torch.cat(gathered, dim=0)
+
+        global_log_probability = gather_equal_shape(local_log_probability)
+        global_support = gather_equal_shape(local_support)
+        global_mask = gather_equal_shape(local_mask.to(torch.uint8)).bool()
+        global_measure_scale = gather_equal_shape(local_measure_scale)
+        global_weight, statistics = scope_e_weights(
+            global_log_probability,
+            global_support,
+            global_mask,
+            gradient_measure_scale=global_measure_scale,
+        )
+
+        local_batch_size = local_log_probability.shape[0]
+        local_weight = global_weight[
+            rank * local_batch_size : (rank + 1) * local_batch_size
+        ]
+        chunks = list(local_weight.split(self.config.data.micro_batch_size_per_gpu))
+        return chunks, statistics
+
     def _compute_loss_and_backward(self, batch, do_backward=True):
         """Compute loss with optional sequence parallelism and remove padding features"""
         use_sp = self.use_remove_padding and self.config.ulysses_sequence_parallel_size > 1
-        if use_sp and self.loss_method not in ("sft", "dft"):
+        if use_sp and self.loss_method != "sft":
             raise NotImplementedError(
                 f"loss.method={self.loss_method} is only supported without sequence parallelism "
                 "(set ulysses_sequence_parallel_size=1)."
@@ -480,7 +680,8 @@ class FSDPSFTTrainer:
         input_ids = batch["input_ids"].to(self.device_name)
         attention_mask = batch["attention_mask"].to(self.device_name)
         position_ids = batch["position_ids"].to(self.device_name)
-        loss_mask = batch.pop("loss_mask")[:, :-1].reshape(-1).to(self.device_name)
+        token_loss_mask = batch.pop("loss_mask")[:, :-1].to(self.device_name)
+        loss_mask = token_loss_mask.reshape(-1)
         loss_fct = nn.CrossEntropyLoss(reduction="none")
 
         # Context manager for sequence parallel if needed
@@ -494,11 +695,11 @@ class FSDPSFTTrainer:
                 )
                 logits = output.logits
 
-                shift_logits = logits[..., :-1, :].contiguous()
-                shift_labels = labels.contiguous()
+                shift_logits_3d = logits[..., :-1, :].contiguous()
+                shift_labels_2d = labels.contiguous()
                 # Flatten the tokens
-                shift_logits = shift_logits.view(-1, self.model.config.vocab_size)
-                shift_labels = shift_labels.view(-1)
+                shift_logits = shift_logits_3d.view(-1, self.model.config.vocab_size)
+                shift_labels = shift_labels_2d.view(-1)
                 # Enable model parallelism
                 shift_labels = shift_labels.to(shift_logits.device)
 
@@ -517,14 +718,50 @@ class FSDPSFTTrainer:
                 loss = loss_fct(shift_logits, shift_labels)
                 original_loss = loss.clone()
 
-                # PriFT methods derive token weights from a frozen reference forward on
-                # the SAME input ids / attention mask / position ids; sft and dft use the
-                # online logits directly. Only the online model receives gradients.
-                if self.use_reference:
+                # Only the mathematical objective varies.  Data, shifted
+                # labels, response mask, reduction and optimizer are shared.
+                if self.loss_method == "prift_mass":
                     token_weights = self._reference_weights(input_ids, attention_mask, position_ids)
+                    loss = loss * token_weights.to(loss.device)
+                elif self.loss_method == "asft":
+                    token_weights = dft_weights(shift_logits, shift_labels)
+                    kl_divergence = self._reference_kl(
+                        input_ids,
+                        attention_mask,
+                        position_ids,
+                        shift_logits_3d,
+                    ).reshape(-1)
+                    loss = (
+                        loss * token_weights.to(loss.device)
+                        + self.asft_kl_coef * kl_divergence.to(loss.device)
+                    )
+                elif self.loss_method == "ours":
+                    if hasattr(self, "_ours_weight_chunks"):
+                        index = self._ours_weight_index
+                        token_weights = self._ours_weight_chunks[index].reshape(-1)
+                        self._ours_weight_index += 1
+                    else:
+                        reference_support = self._reference_support_score(
+                            input_ids,
+                            attention_mask,
+                            position_ids,
+                            token_loss_mask,
+                        )
+                        log_probability = target_log_probabilities(
+                            shift_logits,
+                            shift_labels,
+                        ).view_as(token_loss_mask)
+                        token_weights, statistics = scope_e_weights(
+                            log_probability,
+                            reference_support,
+                            token_loss_mask,
+                        )
+                        token_weights = token_weights.reshape(-1)
+                        self._last_objective_metrics = statistics
+                    loss = loss * token_weights.to(loss.device)
                 else:
                     token_weights = self._token_weights(self.loss_method, shift_logits, shift_labels)
-                loss = loss * token_weights.to(loss.device)
+                    loss = loss * token_weights.to(loss.device)
                 loss = loss * loss_mask.to(loss.device)
                 original_loss = original_loss * loss_mask.to(original_loss.device)
             else:
@@ -602,6 +839,12 @@ class FSDPSFTTrainer:
     def training_step(self, batch: TensorDict):
         self.fsdp_model.train()
 
+        if self.loss_method == "ours":
+            self._ours_weight_chunks, self._last_objective_metrics = (
+                self._prepare_ours_coefficients(batch)
+            )
+            self._ours_weight_index = 0
+
         log_gpu_memory_usage("Before optimizer zero_grad", logger=logger)
 
         self.optimizer.zero_grad()
@@ -650,7 +893,21 @@ class FSDPSFTTrainer:
         elif is_npu_available:
             torch.distributed.all_reduce(step_loss)
             step_loss /= self.device_mesh.size(0)
-        return {"train/loss": step_loss.detach().item(), "train/lr(1e-3)": lr * 1e3, "train/original_loss": step_original_loss}
+        metrics = {
+            "train/loss": step_loss.detach().item(),
+            "train/lr(1e-3)": lr * 1e3,
+            "train/original_loss": step_original_loss,
+        }
+        if self.loss_method == "ours":
+            if self._ours_weight_index != len(self._ours_weight_chunks):
+                raise RuntimeError(
+                    "ours coefficient/micro-batch count mismatch: "
+                    f"used {self._ours_weight_index} of {len(self._ours_weight_chunks)}"
+                )
+            metrics.update(self._last_objective_metrics)
+            del self._ours_weight_chunks
+            del self._ours_weight_index
+        return metrics
 
     def validation_step(self, batch: TensorDict):
         self.fsdp_model.eval()
