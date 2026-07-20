@@ -12,6 +12,7 @@ EXPECTED_METHOD=${EXPECTED_METHOD:-${METHOD:?Set METHOD or EXPECTED_METHOD}}
 EXPECTED_OBJECTIVE=${EXPECTED_OBJECTIVE:-}
 EXPECTED_MEASURE=${EXPECTED_MEASURE:-}
 EXPECTED_SEED=${EXPECTED_SEED:-1}
+DATA_SCALE=${DATA_SCALE:?Set DATA_SCALE to 10k, 30k, or 100k}
 LOG_ROOT=${LOG_ROOT:-${EVAL_ROOT}/logs}
 WAIT_TIMEOUT_SECONDS=${WAIT_TIMEOUT_SECONDS:-7200}
 SENTINEL=${TRAIN_OUTPUT}/TRAINING_COMPLETE.json
@@ -54,6 +55,7 @@ run_worker() {
     EXPECTED_OBJECTIVE="${EXPECTED_OBJECTIVE}" \
     EXPECTED_MEASURE="${EXPECTED_MEASURE}" \
     EXPECTED_SEED="${EXPECTED_SEED}" \
+    DATA_SCALE="${DATA_SCALE}" \
     EVAL_GPU="${gpu}" \
     bash "${WORKER_SCRIPT}" "${worker}" \
       > "${LOG_ROOT}/worker_${worker}.log" 2>&1
@@ -82,4 +84,4 @@ if (( status != 0 )); then
 fi
 
 EVAL_ROOT="${EVAL_ROOT}" bash "${MERGE_SCRIPT}"
-echo "[orchestrator] six-dataset Average@16 evaluation complete"
+echo "[orchestrator] six-dataset Avg@16/P@16 evaluation complete"

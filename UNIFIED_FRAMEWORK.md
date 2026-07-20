@@ -21,6 +21,11 @@ All six methods use the same:
 
 Only `loss.method` changes.
 
+The trainer follows current verl gradient accumulation semantics: each
+micro-batch loss is divided by the number of accumulation micro-batches
+**before** `backward()`.  This fixes the older PriFT/verl fork's behavior of
+dividing only the returned logging scalar after backward.
+
 | `loss.method` | Per-token objective |
 |---|---|
 | `sft` | `CE_t` |
@@ -39,18 +44,34 @@ off-by-one response-mask bug: the target `input_ids[:, 1:]` is supervised by
 `loss_mask[:, :-1]`.  Therefore results from this framework should not be
 presented as bitwise reproductions of the earlier buggy ASFT checkpoint.
 
-## Registered 100K configuration
+## Registered 10K/30K/100K configuration
 
 ```bash
 cd /root/sjw/projects/Unified-SFT
-METHOD=prift_mass bash experiments/run_numina100k.sh
+python experiments/prepare_numina_subsets.py
+METHOD=prift_mass DATA_SCALE=30k bash experiments/run_numina_scale.sh
 ```
 
 Allowed methods are `sft`, `dft`, `harmo_saft`, `asft`, `prift_mass`, and
 `ours`.  The launcher fixes the controlled cohort at one epoch, 100,000
 NuminaMath-CoT examples, global batch 256, micro-batch 4/GPU, two GPUs,
 `max_length=2048`, learning rate `5e-5`, seed 1, and the official Qwen config
-`max_position_embeddings=4096`, `rope_theta=10000`.
+`max_position_embeddings=4096`, `rope_theta=10000`.  The three datasets are
+ordered prefixes of one shared 100K parquet and carry both file and canonical
+row hashes.
+
+The resumable full queue is:
+
+```bash
+nohup bash experiments/run_matrix_queue.sh \
+  > /root/sjw/logs/unified_sft_matrix_v1/queue.log 2>&1 &
+```
+
+Each cell is trained and evaluated before the next one starts.  Evaluation
+stores the original grader's 16-way boolean score matrix, so Avg@16 and P@16
+come from the same judgement pass.  After validation, the large temporary
+checkpoint/generations are deleted and a compact auditable archive is kept at
+`/root/sjw/results/unified_sft_matrix_v1/{10k,30k,100k}/<method>`.
 
 Every completed output contains `TRAINING_COMPLETE.json` and a
 `source_snapshot/` directory with hashes of the exact trainer, objective,

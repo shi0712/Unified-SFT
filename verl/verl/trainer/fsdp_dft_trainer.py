@@ -667,8 +667,10 @@ class FSDPSFTTrainer:
         chunks = list(local_weight.split(self.config.data.micro_batch_size_per_gpu))
         return chunks, statistics
 
-    def _compute_loss_and_backward(self, batch, do_backward=True):
+    def _compute_loss_and_backward(self, batch, do_backward=True, n_micro_batches=1):
         """Compute loss with optional sequence parallelism and remove padding features"""
+        if n_micro_batches < 1:
+            raise ValueError(f"n_micro_batches must be positive, got {n_micro_batches}")
         use_sp = self.use_remove_padding and self.config.ulysses_sequence_parallel_size > 1
         if use_sp and self.loss_method != "sft":
             raise NotImplementedError(
@@ -829,8 +831,14 @@ class FSDPSFTTrainer:
                 dp_size = 1
 
             loss = torch.sum(loss) / (valid_token_this_rank + 1e-8) * dp_size
-
             original_loss = torch.sum(original_loss) / (valid_token_this_rank + 1e-8) * dp_size
+
+            # Gradient accumulation must average each micro-batch before
+            # backward. Dividing only the detached return value in
+            # ``training_step`` leaves the actual gradient larger by the
+            # number of micro-batches (the bug in the older PriFT/verl fork).
+            loss = loss / n_micro_batches
+            original_loss = original_loss / n_micro_batches
 
             if do_backward:
                 loss.backward()
@@ -856,9 +864,10 @@ class FSDPSFTTrainer:
         step_loss = 0
         step_original_loss = 0
         for micro_batch in micro_batches:
-            loss, original_loss = self._compute_loss_and_backward(batch=micro_batch)
-            loss = loss / n_micro_batches
-            original_loss = original_loss / n_micro_batches
+            loss, original_loss = self._compute_loss_and_backward(
+                batch=micro_batch,
+                n_micro_batches=n_micro_batches,
+            )
             step_loss += loss.item()
             step_original_loss += original_loss.item()
 

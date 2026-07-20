@@ -8,15 +8,24 @@ fi
 
 WORKER=$1
 PYTHON_BIN=${PYTHON_BIN:-/root/miniconda3/envs/rasft/bin/python}
-RASFT_REPO=${RASFT_REPO:-/root/sjw/projects/RASFT}
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO_DIR=$(cd "${SCRIPT_DIR}/.." && pwd)
 TRAIN_OUTPUT=${TRAIN_OUTPUT:?Set TRAIN_OUTPUT}
-MODEL_PATH=${MODEL_PATH:-${TRAIN_OUTPUT}/global_step_390}
+MODEL_PATH=${MODEL_PATH:?Set MODEL_PATH to the completed checkpoint}
 EVAL_ROOT=${EVAL_ROOT:?Set EVAL_ROOT}
 EXPECTED_METHOD=${EXPECTED_METHOD:?Set EXPECTED_METHOD}
 EXPECTED_OBJECTIVE=${EXPECTED_OBJECTIVE:-}
 EXPECTED_MEASURE=${EXPECTED_MEASURE:-}
 EXPECTED_SEED=${EXPECTED_SEED:-1}
+DATA_SCALE=${DATA_SCALE:?Set DATA_SCALE to 10k, 30k, or 100k}
 SENTINEL=${TRAIN_OUTPUT}/TRAINING_COMPLETE.json
+
+case "${DATA_SCALE}" in
+  10k) EXPECTED_ROWS=10000; EXPECTED_STEPS=39 ;;
+  30k) EXPECTED_ROWS=30000; EXPECTED_STEPS=117 ;;
+  100k) EXPECTED_ROWS=100000; EXPECTED_STEPS=390 ;;
+  *) echo "Unsupported DATA_SCALE=${DATA_SCALE}" >&2; exit 2 ;;
+esac
 
 case "${WORKER}" in
   0) DATA_NAMES=math_oai ;;
@@ -29,7 +38,8 @@ EVAL_GPU=${EVAL_GPU:-0}
 OUTPUT_DIR=${EVAL_ROOT}/worker_${WORKER}
 
 "${PYTHON_BIN}" - "${SENTINEL}" "${MODEL_PATH}" "${EXPECTED_SEED}" \
-  "${EXPECTED_METHOD}" "${EXPECTED_OBJECTIVE}" "${EXPECTED_MEASURE}" <<'PY'
+  "${EXPECTED_METHOD}" "${EXPECTED_OBJECTIVE}" "${EXPECTED_MEASURE}" \
+  "${EXPECTED_ROWS}" "${EXPECTED_STEPS}" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -39,10 +49,9 @@ checkpoint = Path(sys.argv[2]).resolve()
 required = {
     "status": "complete",
     "method": sys.argv[4],
-    "dataset": "AI-MO/NuminaMath-CoT:first-100000",
-    "dataset_sha256": "9fd89b398ecaa869e4e9c1df1d6f5a7956ae014c9589258fa94da4aa80164b1b",
+    "dataset": f"AI-MO/NuminaMath-CoT:first-{int(sys.argv[7])}",
     "seed": int(sys.argv[3]),
-    "optimizer_steps": 390,
+    "optimizer_steps": int(sys.argv[8]),
     "global_batch_size": 256,
     "micro_batch_size_per_gpu": 4,
     "max_length": 2048,
@@ -88,10 +97,24 @@ export RAY_ADDRESS=local
 export TMPDIR=${RAY_JOB_TMPDIR:-/tmp/registered100keval_${WORKER}_$$}
 mkdir -p "${TMPDIR}"
 
-cd "${RASFT_REPO}"
-bash experiments/run_math_eval.sh "${MODEL_PATH}" "${OUTPUT_DIR}" "${DATA_NAMES}"
-"${PYTHON_BIN}" experiments/collect_math_metrics.py \
-  "${OUTPUT_DIR}" --metric mean_acc --datasets "${DATA_NAMES}"
+cd "${REPO_DIR}/math_evaluation"
+"${PYTHON_BIN}" -u math_eval.py \
+  --model_name_or_path "${MODEL_PATH}" \
+  --data_names "${DATA_NAMES}" \
+  --output_dir "${OUTPUT_DIR}" \
+  --data_dir "${REPO_DIR}/math_evaluation/data" \
+  --split test \
+  --prompt_type qwen25-math-cot \
+  --num_test_sample -1 \
+  --seed 0 \
+  --temperature 1 \
+  --n_sampling 16 \
+  --tokenizer_mode slow \
+  --top_p 1 \
+  --max_tokens_per_call 4096 \
+  --start 0 \
+  --end -1 \
+  --use_vllm
 
 "${PYTHON_BIN}" - "${OUTPUT_DIR}" "${DATA_NAMES}" "${WORKER}" <<'PY'
 import json
@@ -102,18 +125,23 @@ from pathlib import Path
 output = Path(sys.argv[1])
 datasets = sys.argv[2].split(",")
 metrics = {}
+pass_metrics = {}
 for dataset in datasets:
     payload = json.loads((output / f"{dataset}_metrics.json").read_text())
     if payload.get("num_scores") != payload.get("num_samples") * 16:
         raise SystemExit(f"{dataset}: incomplete Average@16 sample matrix")
     if len(payload.get("all_acc", [])) != 16:
         raise SystemExit(f"{dataset}: expected 16 sampling columns")
+    if payload.get("num_sampling") != 16:
+        raise SystemExit(f"{dataset}: missing original-grader P@16")
     metrics[dataset] = float(payload["mean_acc"])
+    pass_metrics[dataset] = float(payload["pass_acc"])
 report = {
     "status": "complete",
     "worker": int(sys.argv[3]),
     "datasets": datasets,
     "mean_acc": metrics,
+    "pass_at_16": pass_metrics,
     "protocol": "Unified-SFT controlled qwen25-math-cot Average@16, temperature=1, top_p=1",
 }
 temporary = output / "WORKER_COMPLETE.json.tmp"

@@ -81,9 +81,11 @@ def prepare_data(data_name, args):
 
 def worker_process(rank, world_size, args, data_name, examples_chunk):
     """每个GPU进程的工作函数"""
-    # 设置CUDA设备
+    # The orchestrator has already restricted this worker with
+    # CUDA_VISIBLE_DEVICES.  Select the logical device without rewriting that
+    # environment variable, otherwise two independent workers can both jump
+    # back to physical GPU 0.
     torch.cuda.set_device(rank)
-    os.environ['CUDA_VISIBLE_DEVICES'] = str(rank)
     
     print(f"进程 {rank}: 加载模型到GPU {rank}")
     
@@ -143,9 +145,6 @@ def merge_results(args, data_name, world_size):
         
         # 删除临时文件
         os.remove(result_file)
-    with open(os.path.join(args.output_dir, f"{data_name}_final_results.json"), "w", encoding="utf8") as f:
-        json.dump(all_samples, f, ensure_ascii=False, indent=2)
-    
     # 重新评估合并后的结果
     all_samples, result_json = evaluate(
         samples=all_samples,
@@ -153,6 +152,13 @@ def merge_results(args, data_name, world_size):
         prompt_type=args.prompt_type,
         execute=True,
     )
+
+    # ``evaluate`` attaches the original grader's boolean score vector to
+    # every problem.  Persist the scored form (rather than the pre-grading
+    # form) so Avg@k and Pass@k are exactly reproducible without a second,
+    # timeout-sensitive grader run.
+    with open(os.path.join(args.output_dir, f"{data_name}_final_results.json"), "w", encoding="utf8") as f:
+        json.dump(all_samples, f, ensure_ascii=False, indent=2)
 
     with open(os.path.join(args.output_dir, f"{data_name}_metrics.json"), "w") as f:
         json.dump(result_json, f, indent=4)
@@ -205,6 +211,10 @@ def setup(args):
         # 等待所有进程完成
         for p in processes:
             p.join()
+            if p.exitcode != 0:
+                raise RuntimeError(
+                    f"evaluation worker process exited with code {p.exitcode}"
+                )
         
         # 合并结果
         result_json = merge_results(args, data_name, world_size)
